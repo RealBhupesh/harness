@@ -17,8 +17,10 @@ export async function runAutomatically(
     reason =
       'Automatic task attempt limit reached; run relay auto to continue.';
   while (spent < limit) {
-    const before = allTasks(memory.committedPlan()),
-      cp = memory.checkpoint();
+    const current = memory.snapshot();
+    if (!current.plan) throw new Error('No Relay plan; run relay plan first');
+    const before = allTasks(current.plan),
+      cp = current.checkpoint;
     const resumed = new Set(
       before.filter((t) => t.status === 'in_progress').map((t) => t.id),
     );
@@ -26,6 +28,10 @@ export async function runAutomatically(
     if (before.every((t) => t.status === 'done') && !resumed.size)
       return { completed, reason: 'All tasks complete.' };
     if (
+      // The parallel coordinator must reconcile durable usage and undo an
+      // unverified interrupted merge before it stops on an exhausted cap.
+      // Calling it here does not bypass its own hard budget check.
+      current.source !== 'parallel' &&
       cp &&
       (cp.usage.tokens >= config.maxTokens ||
         cp.usage.cost >= config.maxCost ||
@@ -40,15 +46,17 @@ export async function runAutomatically(
     const result = await runBatch(Math.min(batchSize, limit - spent));
     completed += result.completed;
     reason = result.reason;
-    const after = allTasks(memory.committedPlan()),
+    const next = memory.snapshot();
+    if (!next.plan) throw new Error('Relay plan disappeared between batches');
+    const after = allTasks(next.plan),
       newAttempts = after.reduce((n, t) => n + t.attempts, 0) - attempts;
     spent += Math.max(newAttempts + resumed.size, result.completed);
-    if (after.every((t) => t.status === 'done') && !memory.checkpoint()?.taskId)
+    if (after.every((t) => t.status === 'done') && !next.checkpoint?.taskId)
       return { completed, reason: 'All tasks complete.' };
     // An active task/worker represents a safe pause, not another batch to retry.
     if (
       after.some((t) => t.status === 'in_progress') ||
-      memory.checkpoint()?.taskId
+      next.checkpoint?.taskId
     )
       return { completed, reason };
     const runnable = after.some(

@@ -10,6 +10,8 @@ import { Git } from '../src/git.js';
 import { RunLock } from '../src/lock.js';
 import { answer } from '../src/questions.js';
 import { revisePlan } from '../src/planner.js';
+import { readReceipts } from '../src/receipts.js';
+import { TraceStore } from '../src/trace.js';
 const make = (task: Task) =>
   new MockProvider([
     {
@@ -134,6 +136,8 @@ for (const mode of [
   'rollback',
   'changed',
   'merge-budget',
+  'merge-budget-auto',
+  'trace-import',
   'narrow',
 ]) {
   test(`parallel coordinator recovers SIGKILL during ${mode}`, async () => {
@@ -157,6 +161,8 @@ for (const mode of [
       ],
     }));
     memory.savePlan(p);
+    if (mode === 'trace-import')
+      memory.write('config.json', JSON.stringify({ verificationCommands: [] }));
     if (mode === 'rollback') {
       writeFileSync(
         join(root, 'integration.test.mjs'),
@@ -203,7 +209,7 @@ for (const mode of [
       root,
       mode === 'changed' || mode === 'narrow'
         ? 'workers'
-        : mode === 'merge-budget'
+        : mode.startsWith('merge-budget')
           ? 'merge'
           : mode,
     ];
@@ -223,7 +229,7 @@ for (const mode of [
       workerGit.run(['add', 'unverified.txt']);
       workerGit.run(['commit', '-m', 'extra change after verification']);
     }
-    if (mode === 'rollback' || mode === 'merge-budget') {
+    if (mode === 'rollback' || mode.startsWith('merge-budget')) {
       const config = JSON.parse(memory.read('config.json') || '{}');
       memory.write(
         'config.json',
@@ -231,12 +237,26 @@ for (const mode of [
       );
     }
     if (mode === 'narrow') args.push('1');
-    const resumed = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    const resumed =
+      mode === 'merge-budget-auto' || mode === 'trace-import'
+        ? spawnSync(
+            process.execPath,
+            [
+              '--import',
+              import.meta.resolve('tsx'),
+              resolve('src/cli.ts'),
+              mode === 'trace-import' ? 'resume' : 'auto',
+              '--max-tasks',
+              '2',
+            ],
+            { cwd: root, encoding: 'utf8' },
+          )
+        : spawnSync(process.execPath, args, { encoding: 'utf8' });
     expect(resumed.status, resumed.stderr + resumed.stdout).toBe(0);
     expect(
       memory.loadPlan().milestones[0]!.tasks.filter((t) => t.status === 'done'),
     ).toHaveLength(
-      mode === 'merge-budget'
+      mode.startsWith('merge-budget')
         ? 0
         : mode === 'rollback' || mode === 'changed' || mode === 'narrow'
           ? 1
@@ -251,14 +271,57 @@ for (const mode of [
           .milestones[0]!.tasks.filter((t) => t.status === 'done'),
       ).toHaveLength(2);
     }
-    if (mode === 'merge-budget')
+    if (mode.startsWith('merge-budget')) {
       expect(new Git(root).run(['log', '-1', '--format=%s'])).toContain(
         'revert',
       );
+      expect(
+        new Git(root).run(['ls-tree', '--name-only', 'HEAD']),
+      ).not.toContain('T1.txt');
+    }
     if (mode === 'changed')
       expect(
         new Git(root).run(['ls-tree', '--name-only', 'HEAD']),
       ).not.toContain('unverified.txt');
+    if (mode === 'trace-import') {
+      const parent = new TraceStore(memory.dir);
+      try {
+        const modes = JSON.parse(memory.read('parallel.json')) as {
+          entries: { taskId: string; branch: string }[];
+        };
+        for (const { taskId, branch } of modes.entries) {
+          const child = new TraceStore(
+            new Memory(new Git(root).worktree(branch)).dir,
+          );
+          try {
+            const wrapped = parent
+              .events(taskId)
+              .map(
+                (e) =>
+                  (JSON.parse(e.payload) as { sourceEvent?: string })
+                    .sourceEvent,
+              )
+              .filter(Boolean);
+            expect(wrapped).toEqual(child.events(taskId).map((e) => e.id));
+            const receipt = readReceipts(parent, taskId).receipts.at(-1);
+            expect(receipt).toMatchObject({
+              scope: 'integration',
+              outcome: 'pass',
+            });
+            expect(
+              new Git(root).run([
+                'rev-parse',
+                `${receipt?.artifact?.commit}^{tree}`,
+              ]),
+            ).toBe(receipt?.artifact?.tree);
+          } finally {
+            child.close();
+          }
+        }
+      } finally {
+        parent.close();
+      }
+    }
   });
 }
 
@@ -339,6 +402,28 @@ test('merge checks that mutate an artifact pause without claiming completion', a
   expect(memory.loadPlan().milestones[0]!.tasks[0]!.status).toBe('in_progress');
   expect(git.run(['show', 'HEAD:checked.txt'])).toBe('1');
   expect(readFileSync(join(root, 'checked.txt'), 'utf8')).toBe('2');
+  const trace = new TraceStore(memory.dir);
+  try {
+    const { receipts } = readReceipts(trace, 'T1');
+    expect(receipts).toMatchObject([
+      { scope: 'attempt', outcome: 'pass', workerEvent: expect.any(String) },
+      {
+        scope: 'integration',
+        outcome: 'fail',
+        artifact: {
+          tree: git.run(['rev-parse', 'HEAD^{tree}']),
+          commit: git.run(['rev-parse', 'HEAD']),
+        },
+        checks: [
+          { id: 'required:1', status: 'pass' },
+          { id: 'acceptance:A1', status: 'pass' },
+          { id: 'artifact', status: 'fail' },
+        ],
+      },
+    ]);
+  } finally {
+    trace.close();
+  }
 });
 
 test('human mutations use authoritative journal state and respect the coordinator lock', () => {

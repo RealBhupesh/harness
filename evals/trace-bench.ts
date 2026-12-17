@@ -62,18 +62,21 @@ async function measure(events: number) {
       }),
     );
     const padding = 'x'.repeat(1024);
+    let cursor = '';
     trace.db.transaction(() => {
       for (let i = 0; i < events; i++) {
-        if (i % 5 === 0)
-          trace.record(
-            'llm',
-            {
-              key: 'earlier-' + i,
-              response: { content: padding },
-            },
-            context,
-          );
-        else trace.record('tool', { result: padding }, context);
+        const id =
+          i % 5 === 0
+            ? trace.record(
+                'llm',
+                {
+                  key: 'earlier-' + i,
+                  response: { content: padding },
+                },
+                context,
+              )
+            : trace.record('tool', { result: padding }, context);
+        if (i === Math.floor(events / 2)) cursor = id;
       }
     })();
     const provider = new TracedProvider(
@@ -91,7 +94,32 @@ async function measure(events: number) {
     );
     const html = medianMs(() => report(memory, trace));
     assert.equal(memory.read('report.html').match(/<details>/g)?.length, 200);
-    return { seededEvents: events, miss, hit, html };
+    const legacyPage = () => {
+      const history = trace.events(context.taskId);
+      const index = history.findIndex((e) => e.id === cursor);
+      assert(index >= 0);
+      return history.slice(index + 1, index + 101).map((e) => e.id);
+    };
+    const expected = legacyPage();
+    const legacyPageMs = medianMs(() =>
+      assert.deepEqual(legacyPage(), expected),
+    );
+    const indexedPageMs = medianMs(() => {
+      const page = trace.page(context.taskId, { after: cursor, limit: 100 });
+      assert.deepEqual(
+        page.events.map((e) => e.id),
+        expected,
+      );
+      assert.equal(page.hasMore, true);
+    });
+    return {
+      seededEvents: events,
+      miss,
+      hit,
+      html,
+      legacyPageMs,
+      indexedPageMs,
+    };
   } finally {
     trace.close();
     rmSync(root, { recursive: true, force: true });

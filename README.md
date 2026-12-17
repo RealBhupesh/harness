@@ -16,6 +16,21 @@ The command runner is a restricted policy boundary, not an operating-system sand
 
 `relay status` reports progress and estimated usage. `relay trace T1` prints persisted task events. `relay report` regenerates `.relay/report.html`; every completed run also generates it. SQLite and JSONL traces and checkpoints are local runtime files; add the ignore rules shown in `.gitignore` to target repositories. Trace text and Markdown/checkpoints redact recognized keys and injected credential values. Redaction and the secret scan are defense in depth, not exhaustive secret detection.
 
+### Inspect a run from a script
+
+```sh
+relay status --json --require-complete
+relay trace T1 --json --limit 100
+# Pass nextCursor as --after to get the next page or check for new events.
+relay trace T1 --json --after "$cursor" --limit 100
+```
+
+Status reads the parallel journal or serial checkpoint before falling back to the plan, not stale generated Markdown. It needs no provider and creates no runtime files. With `--require-complete`, exit status 0 means all tasks are recorded done and no task checkpoint remains; 2 means incomplete, and 1 means the inspection itself failed. Without it, incomplete work is reported normally (exit 0). This is a progress gate, not a claim about later edits to the checkout or the process being alive.
+
+Both JSON forms include `schemaVersion: 1`. A trace page returns events in insertion order, `nextCursor` and `hasMore`. The cursor is a local event ID, scoped to the same task and ledger. An empty page keeps the supplied cursor for polling. A missing or different task's cursor is an error, not a restart. Page sizes are capped at 1,000 events, not a fixed byte size; events retain their saved `payload` text. The original text trace command still prints the full task history.
+
+Run `relay receipts T1` (or add `--json`) to see planned checks, their actual outcomes, the independently reviewed tree, and its integrated commit when recorded. For parallel runs, the combined tree has a separate receipt and can fail even when the worker attempt passed. See [what a receipt proves](docs/verification-receipts.md).
+
 ## Existing Claude and Codex subscriptions
 
 Use the official logged-in CLIs with `relay init --profile economy --provider hybrid`, then supply a real `GOAL.md` and run `relay auto --max-tasks 20`. The hybrid profile uses Claude Haiku for planning, Codex for work and Claude Sonnet for independent verification. Choose `codex-cli` or `claude-cli` instead to use one account. For an existing setup, use `relay profile economy --provider hybrid` before starting work.
@@ -23,6 +38,8 @@ Use the official logged-in CLIs with `relay init --profile economy --provider hy
 Automatic mode continues bounded batches while preserving cumulative usage and checkpoints. It stops on completion, blocked work, quota pauses or task/token/time limits. Native adapters require subscription authentication, remove API-key environment variables and refuse API authentication. Quotas still apply; there is no silent paid API fallback. See [subscription setup and limits](docs/subscriptions.md).
 
 ## Parallel execution
+
+Parallel resume imports only new worker events after adopting prior history. SQLite commits each event and its source cursor together; the JSONL mirror can lag if a process dies between commit and append. See the [ledger benchmark](evals/README.md#parallel-worker-ledger-benchmark).
 
 Use `relay run --parallel 2 --max-tasks 5` for independent tasks. Each worker runs in its own worktree; verified branches merge one at a time, with the required suite and acceptance checks run again on the combined tree. Conflicts requeue the task; integration failures produce an explicit revert commit. The attempt cap includes failed attempts. Resume restores the saved width and reconciles worker spending before allocating more budget. Answers and replans require the runner to be stopped.
 
@@ -57,3 +74,5 @@ Run `pnpm bench:trace` to see how model-response lookup and report generation sc
 Run `pnpm eval` for isolated offline benchmarks and an oracle-backed scorecard. Optional real-provider runs require explicit configuration; see [evals/README.md](evals/README.md). The [scheduled workflow](docs/continuous-running.md) is disabled by default and opens a progress PR only when explicitly enabled. Interrupted Actions worktrees require manual recovery; local crash resume is tested.
 
 [Cloud setup](docs/cloud-environment.md) describes writable caches, reusable installation, and continuation instructions. `GOAL.md` still needs your real objective before Relay can generate the downstream plan.
+
+See the [harness audit and roadmap](docs/harness-roadmap.md) for what works today, what is missing, and how Relay compares with other harnesses.

@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs';
-import { ResponseSchema } from './provider.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -13,9 +12,11 @@ import { Memory } from './memory.js';
 import { Git } from './git.js';
 import { RunLock } from './lock.js';
 import { Orchestrator } from './orchestrator.js';
+import { FailedCheck, VerificationReceipt } from './receipts.js';
 import { TraceStore, report } from './trace.js';
 import { ToolRunner } from './tools.js';
 import { deadlineSignal } from './limits.js';
+import { workerUsage } from './worker-ledger.js';
 import type { LLMProvider } from './provider.js';
 const EntrySchema = z.object({
   taskId: z.string(),
@@ -34,7 +35,6 @@ const EntrySchema = z.object({
   mergeTree: z.string().nullable(),
   mergeSha: z.string().nullable(),
   failure: z.string().nullable(),
-  tracesCopied: z.boolean(),
   verifiedSha: z.string().nullable().default(null),
   verifiedTree: z.string().nullable().default(null),
 });
@@ -154,37 +154,51 @@ export class ParallelCoordinator {
         );
         save();
       };
-      const checks = async (entry: Entry) => {
+      const checks = async (entry: Entry, receipt: VerificationReceipt) => {
         const ms = remainingWall();
         if (ms <= 0)
           throw new Error('Run wall-time budget reached during integration');
         const signal = deadlineSignal(ms),
           tools = new ToolRunner(this.root, this.config);
-        for (const argv of this.config.verificationCommands) {
-          const result = await tools.command(argv, signal);
-          store.record(
-            'merge_check',
-            { argv, result },
-            { runId: cp.runId, taskId: entry.taskId },
-          );
-          if (result.code !== 0)
-            throw new Error(
-              `integration regression: ${argv.join(' ')}: ${result.stderr}`,
+        for (const [
+          index,
+          argv,
+        ] of this.config.verificationCommands.entries()) {
+          await receipt.check(`required:${index + 1}`, async () => {
+            const result = await tools.command(argv, signal);
+            store.record(
+              'merge_check',
+              { argv, result },
+              { runId: cp.runId, taskId: entry.taskId },
             );
+            if (result.code !== 0)
+              throw new FailedCheck(
+                `integration regression: ${argv.join(' ')}: ${result.stderr}`,
+                result.code,
+              );
+          });
         }
         for (const c of taskFor(entry).acceptance) {
-          if (c.kind === 'fileContains') {
-            if (
-              !(
-                await tools.run(
-                  { name: 'read', args: { path: c.path } },
-                  signal,
-                )
-              ).includes(c.text)
-            )
-              throw new Error(`integration regression: ${c.id}`);
-          } else if ((await tools.command(c.argv, signal)).code !== 0)
-            throw new Error(`integration regression: ${c.id}`);
+          await receipt.check(`acceptance:${c.id}`, async () => {
+            if (c.kind === 'fileContains') {
+              if (
+                !(
+                  await tools.run(
+                    { name: 'read', args: { path: c.path } },
+                    signal,
+                  )
+                ).includes(c.text)
+              )
+                throw new Error(`integration regression: ${c.id}`);
+            } else {
+              const result = await tools.command(c.argv, signal);
+              if (result.code !== 0)
+                throw new FailedCheck(
+                  `integration regression: ${c.id}`,
+                  result.code,
+                );
+            }
+          });
         }
       };
       const revert = (entry: Entry) => {
@@ -226,24 +240,7 @@ export class ParallelCoordinator {
           ledger = new TraceStore(memory.dir);
         let observed = { tokens: 0, cost: 0 };
         try {
-          for (const event of ledger
-            .events(entry.taskId)
-            .filter((e) => e.kind === 'llm' || e.kind === 'llm_error')) {
-            const data = JSON.parse(event.payload) as {
-              response?: unknown;
-              usage?: unknown;
-            };
-            const usage =
-              event.kind === 'llm'
-                ? ResponseSchema.parse(data.response).usage
-                : data.usage !== undefined
-                  ? ResponseSchema.shape.usage.parse(data.usage)
-                  : undefined;
-            if (usage) {
-              observed.tokens += usage.tokens;
-              observed.cost += usage.cost;
-            }
-          }
+          observed = workerUsage(ledger, entry.taskId);
         } finally {
           ledger.close();
         }
@@ -348,7 +345,6 @@ export class ParallelCoordinator {
               mergeTree: null,
               mergeSha: null,
               failure: null,
-              tracesCopied: false,
               verifiedSha: null,
               verifiedTree: null,
             };
@@ -415,26 +411,12 @@ export class ParallelCoordinator {
               {
                 const childTrace = new TraceStore(memory.dir);
                 try {
-                  const copied = new Set(
-                    store
-                      .events(task.id)
-                      .map(
-                        (e) =>
-                          (JSON.parse(e.payload) as { sourceEvent?: string })
-                            .sourceEvent,
-                      ),
+                  store.copyWorkerEvents(
+                    childTrace,
+                    cp.runId,
+                    task.id,
+                    entry.branch,
                   );
-                  for (const event of childTrace.events(task.id))
-                    if (!copied.has(event.id))
-                      store.record(
-                        event.kind,
-                        {
-                          sourceEvent: event.id,
-                          worker: event.runId,
-                          payload: JSON.parse(event.payload),
-                        },
-                        { runId: cp.runId, taskId: task.id },
-                      );
                 } finally {
                   childTrace.close();
                 }
@@ -538,21 +520,34 @@ export class ParallelCoordinator {
               'Recovered merge tree differs from recorded artifact',
             );
           save();
+          const receipt = new VerificationReceipt(
+            store,
+            { runId: cp.runId, taskId: entry.taskId },
+            'integration',
+            entry.branch,
+            taskFor(entry),
+            this.config,
+            { tree: entry.mergeTree!, commit: entry.mergeSha },
+          );
           try {
             if (this.git.changes().length)
               throw new Error(
                 'Main checkout contains changes from interrupted verification',
               );
-            await checks(entry);
-            if (
-              this.git.changes().length ||
-              this.git.run(['rev-parse', 'HEAD']) !== entry.mergeSha ||
-              this.git.run(['rev-parse', 'HEAD^{tree}']) !== entry.mergeTree
-            )
-              throw new Error(
-                'Merge checks changed the pinned checkout artifact',
-              );
+            await checks(entry, receipt);
+            await receipt.check('artifact', () => {
+              if (
+                this.git.changes().length ||
+                this.git.run(['rev-parse', 'HEAD']) !== entry.mergeSha ||
+                this.git.run(['rev-parse', 'HEAD^{tree}']) !== entry.mergeTree
+              )
+                throw new Error(
+                  'Merge checks changed the pinned checkout artifact',
+                );
+            });
+            receipt.pass();
           } catch (error) {
+            receipt.fail(error);
             if (
               this.git.changes().length ||
               this.git.run(['rev-parse', 'HEAD']) !== entry.mergeSha

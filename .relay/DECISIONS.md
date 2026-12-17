@@ -32,3 +32,12 @@ Use deterministic mock fixtures for pipeline regression and separate immutable s
 
 ## E3 Trace lookup
 Index the existing SQLite ledger rather than maintaining a second cache. Model replay keeps the first matching run, task (including a null planner task), and key, then verifies the fingerprint. Unreadable JSON must not silently turn a paid call into a cache miss. A scoped partial index streams failed-call receipts for reconciliation. Reports query the last 200 rows in reverse insertion order and reverse those rows in memory. The full task trace and JSONL mirror remain unchanged.
+
+## E4 Authoritative read model
+Prefer the parallel journal or serial checkpoint over stale projections for operational progress. JSON status reports persisted state, not inferred process liveness, and opt-in completion gating retains legacy success semantics for callers. Task-specific trace cursors use event IDs, not mutable row offsets. Automatic mode defers parallel cap enforcement to the coordinator because its budget gate first reconciles receipts and repairs pending interrupted integration.
+
+## E5 Verification receipts
+Record start/terminal snapshots and a separate commit link in the existing trace ledger, not a second source of truth. An interrupted process leaves an unknown start snapshot, not fake failures or successes. Attempt results pin the tree after worktree checks; combined integration checks have their own receipt. Serial promotion merges the verified SHA rather than resolving a potentially changed branch. A locally recorded receipt isn't a signed release attestation or a statement about the subsequently edited checkout.
+
+## E6 Incremental parallel history
+In the coordinator ledger, key a cursor by parent run, task, and worker attempt; store the source event UUID, not the child's mutable SQLite row offset. Advance it in the same SQLite transaction as the parent event. Migrate a provably contiguous legacy prefix; refuse to guess if it contains a gap or a saved cursor is missing from its original worker. Keep receipt payloads and usage semantics unchanged. JSONL is a best-effort mirror after SQLite commit, not a recovery log.
