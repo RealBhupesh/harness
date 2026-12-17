@@ -38,7 +38,7 @@ const EntrySchema = z.object({
   verifiedSha: z.string().nullable().default(null),
   verifiedTree: z.string().nullable().default(null),
 });
-const JournalSchema = z.object({
+export const ParallelJournalSchema = z.object({
   plan: PlanSchema,
   checkpoint: CheckpointSchema,
   width: z.number().int().min(1).max(8),
@@ -82,8 +82,8 @@ export class ParallelCoordinator {
         );
       const old = this.memory.read('parallel.json');
       const journal = old
-        ? JournalSchema.parse(JSON.parse(old))
-        : JournalSchema.parse({
+        ? ParallelJournalSchema.parse(JSON.parse(old))
+        : ParallelJournalSchema.parse({
             plan: this.memory.loadPlan(),
             checkpoint:
               initial ??

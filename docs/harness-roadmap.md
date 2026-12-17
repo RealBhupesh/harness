@@ -36,6 +36,7 @@ Scope: representative upstreams, not a claim to cover or outperform every agent.
 1. **E4: trustworthy operator surface and recovery.** Durable snapshots, machine-readable completion check and bounded log pagination. Test stale projections, loss of a process at integration, and budget exhaustion without invoking a live provider.
 2. **E5: verification receipts.** Shipped offline in this increment: separately record pass/fail/skipped, link reviewed artifacts to trees and commits, and check crash recovery. Next, make one portfolio demo that walks a reviewer through a stopped/resumed run and the receipts without relying on self-reported success.
 3. **E6: Incremental worker recovery.** Shipped offline: scoped receipt and usage reads, incremental worker trace import, legacy cursor adoption, and a crash test at the SQLite/JSONL boundary.
-4. **Isolation before scale.** Build and test containment for untrusted repositories, keeping provider authentication separate from code under execution. Then exercise portable resume on a fresh runner.
+4. **E7: Static preflight.** Shipped offline: preview start/resume blockers without executing project checks or attempting inference. This gives operators a better stop/go signal; it does not create an isolation boundary.
+5. **Isolation before scale.** Build and test containment for untrusted repositories, keeping provider authentication separate from code under execution. Then exercise portable resume on a fresh runner.
 
 Do not present Relay as a safer or faster replacement for Codex/Claude Code overall. Its differentiator is being able to show **what exact artifact was checked, what survived a crash, and why the run did or did not advance**.

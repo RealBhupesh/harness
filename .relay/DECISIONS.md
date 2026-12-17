@@ -41,3 +41,6 @@ Record start/terminal snapshots and a separate commit link in the existing trace
 
 ## E6 Incremental parallel history
 In the coordinator ledger, key a cursor by parent run, task, and worker attempt; store the source event UUID, not the child's mutable SQLite row offset. Advance it in the same SQLite transaction as the parent event. Migrate a provably contiguous legacy prefix; refuse to guess if it contains a gap or a saved cursor is missing from its original worker. Keep receipt payloads and usage semantics unchanged. JSONL is a best-effort mirror after SQLite commit, not a recovery log.
+
+## E7 Static preflight
+Separate persisted progress, read-only preflight, and live CLI authentication checks. Inspect Git with optional locks and fsmonitor disabled; skip the dirt check when filters are configured. Reuse the runtime command allowlist and path validation without executing a command. Diagnose known blockers instead of editing recovery state, acquiring a lock, or inferring successful future execution.

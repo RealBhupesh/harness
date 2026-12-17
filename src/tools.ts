@@ -63,7 +63,7 @@ export class ToolRunner {
     }
     return target;
   }
-  async command(argv: string[], signal?: AbortSignal): Promise<CommandResult> {
+  validateCommand(argv: string[]) {
     const [bin, sub, ...args] = argv;
     const allowed =
       (bin === 'node' && (sub === '--test' || sub === '--check')) ||
@@ -79,6 +79,9 @@ export class ToolRunner {
         if (arg.startsWith('-')) throw new Error('Node flags are forbidden');
         this.path(arg);
       }
+  }
+  async command(argv: string[], signal?: AbortSignal): Promise<CommandResult> {
+    this.validateCommand(argv);
     return this.spawn(argv, signal);
   }
   async git(argv: string[], signal?: AbortSignal): Promise<CommandResult> {

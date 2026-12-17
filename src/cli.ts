@@ -15,6 +15,7 @@ import { Orchestrator } from './orchestrator.js';
 import { TracePageOptions, TraceStore, report } from './trace.js';
 import { status, statusText } from './status.js';
 import { readReceipts } from './receipts.js';
+import { preflight } from './preflight.js';
 
 function traceOptions(args: string[]) {
   const [taskId, ...flags] = args;
@@ -45,11 +46,37 @@ export async function main(argv = process.argv.slice(2), root = process.cwd()) {
   const [command, ...args] = argv;
   if (!command || command === '--help') {
     console.log(
-      'relay init [--profile economy --provider codex-cli|claude-cli|hybrid] | profile economy --provider NAME | doctor | plan | auto [--max-tasks N] [--parallel N] | run [--max-tasks N] [--parallel N] | resume [--max-tasks N] | status [--json] [--require-complete] | trace <taskId> [--json [--after ID] [--limit N]] | receipts <taskId> [--json] | report | answer <taskId> <text>',
+      'relay init [--profile economy --provider codex-cli|claude-cli|hybrid] | profile economy --provider NAME | doctor | preflight [--json] | plan | auto [--max-tasks N] [--parallel N] | run [--max-tasks N] [--parallel N] | resume [--max-tasks N] | status [--json] [--require-complete] | trace <taskId> [--json [--after ID] [--limit N]] | receipts <taskId> [--json] | report | answer <taskId> <text>',
     );
     return;
   }
-  const memory = new Memory(root, command !== 'status');
+  const memory = new Memory(root, !['status', 'preflight'].includes(command));
+  if (command === 'preflight') {
+    if (args.length > 1 || (args[0] !== undefined && args[0] !== '--json'))
+      throw new Error('Expected preflight [--json]');
+    const result = preflight(memory);
+    console.log(
+      args[0] === '--json'
+        ? JSON.stringify(result)
+        : [
+            `Relay preflight: ${result.result} (static only)`,
+            ...(result.checkout?.branch
+              ? [`Branch: ${result.checkout.branch}`]
+              : []),
+            ...(result.activeTasks.length
+              ? [`Active tasks: ${result.activeTasks.join(', ')}`]
+              : []),
+            ...(result.readyTasks.length
+              ? [`Ready tasks: ${result.readyTasks.join(', ')}`]
+              : []),
+            ...result.checks.map(
+              (check) => `${check.severity}: ${check.message}`,
+            ),
+            result.nextAction,
+          ].join('\n'),
+    );
+    return result.result === 'blocked' ? 2 : 0;
+  }
   if (command === 'init' || command === 'profile') {
     let selection: import('./profiles.js').Selection = 'codex-cli',
       economy = command === 'profile';

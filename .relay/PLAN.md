@@ -21,3 +21,5 @@
 - [x] E5 Task and integration verification receipts with explicit skipped and unknown outcomes, pinned trees and commit links
 
 - [x] E6 Incremental worker trace import, scoped billing and receipt queries, and crash-boundary recovery benchmark
+
+- [x] E7 Read-only start/resume preflight and actionable operator blockers
