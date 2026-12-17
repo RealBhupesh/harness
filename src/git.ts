@@ -3,6 +3,7 @@ import {
   lstatSync,
   mkdirSync,
   readlinkSync,
+  realpathSync,
   symlinkSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -31,25 +32,89 @@ export class Git {
     if (!name) throw new Error('Relay requires a named branch');
     return name;
   }
-  private isUntrackedDependencyLink(): boolean {
+  private ownsAttempt(path: string, expectedBranch?: string): boolean {
+    const read = (git: Git, ...argv: string[]) =>
+      git.run(['--no-optional-locks', ...argv], { offline: true });
+    const identify = (git: Git) => {
+      const lines = read(
+        git,
+        'rev-parse',
+        '--path-format=absolute',
+        '--show-toplevel',
+        '--absolute-git-dir',
+        '--git-common-dir',
+      ).split('\n');
+      if (lines.length !== 3) throw new Error('Unexpected Git identity');
+      const [root, gitDir, common] = lines.map((line) => realpathSync(line));
+      return { root, gitDir, common };
+    };
+    try {
+      const root = realpathSync(this.root);
+      const candidate = realpathSync(path);
+      if (candidate !== join(root, '.relay', 'worktrees', basename(path)))
+        return false;
+      const parent = identify(this);
+      const child = identify(new Git(candidate));
+      if (
+        parent.root !== root ||
+        child.root !== candidate ||
+        child.common !== parent.common ||
+        child.gitDir === child.common
+      )
+        return false;
+      // Common Git metadata alone is insufficient: a moved checkout keeps
+      // that pointer but is not registered at its current filesystem path.
+      return read(this, 'worktree', 'list', '--porcelain', '-z')
+        .split('\0\0')
+        .some((record) => {
+          const [location, ...fields] = record.split('\0');
+          return (
+            location === `worktree ${candidate}` &&
+            !fields.some((field) => field.startsWith('prunable')) &&
+            fields.some((field) =>
+              expectedBranch === undefined
+                ? field.startsWith('branch refs/heads/')
+                : field === `branch refs/heads/${expectedBranch}`,
+            )
+          );
+        });
+    } catch {
+      return false;
+    }
+  }
+  private dependencyLink(): 'ordinary' | 'managed' | 'unknown' {
     const worktrees = dirname(this.root);
     const relay = dirname(worktrees);
     if (basename(worktrees) !== 'worktrees' || basename(relay) !== '.relay')
-      return false;
+      return 'ordinary';
+    const parent = dirname(relay);
     const modules = join(this.root, 'node_modules');
-    return (
-      lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink() ===
-        true &&
-      readlinkSync(modules) === join(dirname(relay), 'node_modules') &&
-      !this.run(['ls-files', '--cached', '--', 'node_modules'])
-    );
+    try {
+      if (
+        !lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink() ||
+        readlinkSync(modules) !== join(parent, 'node_modules') ||
+        this.run(['ls-files', '--cached', '--', 'node_modules'])
+      )
+        return 'ordinary';
+      return new Git(parent).ownsAttempt(this.root) ? 'managed' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
   }
   changes(): string[] {
-    const lines = this.run(['status', '--porcelain', '--untracked-files=all'])
+    const lines = this.run([
+      '--no-optional-locks',
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+    ])
       .split('\n')
       .filter(Boolean)
       .filter((line) => !line.slice(3).startsWith('.relay/'));
-    if (lines.includes('?? node_modules') && this.isUntrackedDependencyLink())
+    if (
+      lines.includes('?? node_modules') &&
+      this.dependencyLink() === 'managed'
+    )
       return lines.filter((line) => line !== '?? node_modules');
     return lines;
   }
@@ -58,19 +123,31 @@ export class Git {
   }
   prepare(branch: string, baseSha: string): string {
     const path = this.worktree(branch);
-    if (existsSync(path)) {
-      const existing = new Git(path);
-      if (
-        existing.run(['rev-parse', '--show-toplevel']) !== path ||
-        existing.branch() !== branch
-      )
+    const worktrees = dirname(path);
+    for (const directory of [dirname(worktrees), worktrees]) {
+      const entry = lstatSync(directory, { throwIfNoEntry: false });
+      if (entry && !entry.isDirectory())
         throw new Error(
-          'Attempt worktree metadata is incomplete or unexpected',
+          'Attempt worktree location must not pass through a symlink or non-directory',
         );
+    }
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    const assertOwned = () => {
+      if (!this.ownsAttempt(path, branch))
+        throw new Error(
+          'Attempt path is not a registered linked worktree of this repository',
+        );
+    };
+    if (existing) {
+      if (!existing.isDirectory())
+        throw new Error(
+          'Attempt path is not a registered linked worktree of this repository',
+        );
+      assertOwned();
     } else {
       if (this.changes().length)
         throw new Error('Repository must be clean before a task');
-      mkdirSync(join(this.root, '.relay', 'worktrees'), { recursive: true });
+      mkdirSync(worktrees, { recursive: true });
       this.run(['worktree', 'add', '-b', branch, path, baseSha]);
     }
     // The worktree can already exist after a crash between Git creation and
@@ -80,8 +157,10 @@ export class Git {
     if (
       existsSync(modules) &&
       !lstatSync(attemptModules, { throwIfNoEntry: false })
-    )
+    ) {
+      if (!existing) assertOwned();
       symlinkSync(modules, attemptModules, 'dir');
+    }
     return path;
   }
   diff(): string {
@@ -106,8 +185,14 @@ export class Git {
     ];
     // A directory-only ignore pattern does not match the runtime symlink.
     // Never add Relay's own untracked dependency link to the verified tree.
-    if (names.includes('node_modules') && this.isUntrackedDependencyLink())
-      names.splice(names.indexOf('node_modules'), 1);
+    if (names.includes('node_modules')) {
+      const link = this.dependencyLink();
+      if (link === 'unknown')
+        throw new Error(
+          'Cannot verify Relay dependency link ownership; refusing to stage changes',
+        );
+      if (link === 'managed') names.splice(names.indexOf('node_modules'), 1);
+    }
     for (let start = 0; start < names.length; start += 100)
       this.run([
         'add',

@@ -1,12 +1,13 @@
 import { expect, test } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -179,6 +180,75 @@ test.each(['directory', 'dangling link'])(
     else expect(readlinkSync(modules)).toBe(absentTarget);
   },
 );
+test('an unrelated checkout at the expected attempt path receives no dependency link', () => {
+  const root = fixture();
+  const git = new Git(root);
+  const branch = 'relay/foreign-attempt';
+  const attempt = git.worktree(branch);
+  mkdirSync(attempt, { recursive: true });
+  execFileSync('git', ['init', '-b', branch, attempt]);
+  const foreign = new Git(attempt);
+  foreign.run(['config', 'user.name', 'Local test']);
+  foreign.run(['config', 'user.email', 'local-test@example.test']);
+  writeFileSync(join(attempt, 'owned.txt'), 'foreign checkout');
+  foreign.run(['add', 'owned.txt']);
+  foreign.run(['commit', '-m', 'foreign fixture']);
+  const foreignHead = foreign.run(['rev-parse', 'HEAD']);
+  mkdirSync(join(root, 'node_modules'));
+
+  expect(() => git.prepare(branch, git.run(['rev-parse', 'HEAD']))).toThrow(
+    'not a registered linked worktree',
+  );
+  expect(existsSync(join(attempt, 'node_modules'))).toBe(false);
+  expect(foreign.run(['rev-parse', 'HEAD'])).toBe(foreignHead);
+  expect(foreign.changes()).toEqual([]);
+  expect(readFileSync(join(attempt, 'owned.txt'), 'utf8')).toBe(
+    'foreign checkout',
+  );
+
+  // A directory layout and matching link target do not establish ownership.
+  symlinkSync(join(root, 'node_modules'), join(attempt, 'node_modules'), 'dir');
+  expect(foreign.changes()).toContain('?? node_modules');
+  expect(() => foreign.diff()).toThrow(
+    'Cannot verify Relay dependency link ownership',
+  );
+  expect(foreign.run(['diff', '--cached', '--name-only'])).toBe('');
+});
+test('a moved checkout sharing the Git common directory is not a registered attempt', () => {
+  const root = fixture();
+  const git = new Git(root);
+  const attempt = git.prepare(
+    'relay/registered',
+    git.run(['rev-parse', 'HEAD']),
+  );
+  const moved = join(dirname(attempt), 'unregistered');
+  renameSync(attempt, moved);
+  const candidate = new Git(moved);
+  expect(
+    candidate.run(['rev-parse', '--path-format=absolute', '--git-common-dir']),
+  ).toBe(git.run(['rev-parse', '--path-format=absolute', '--git-common-dir']));
+  mkdirSync(join(root, 'node_modules'));
+  symlinkSync(join(root, 'node_modules'), join(moved, 'node_modules'), 'dir');
+
+  expect(candidate.changes()).toContain('?? node_modules');
+  expect(() => candidate.diff()).toThrow(
+    'Cannot verify Relay dependency link ownership',
+  );
+  expect(candidate.run(['diff', '--cached', '--name-only'])).toBe('');
+});
+test('prepare does not create a worktree through a symlinked worktree directory', () => {
+  const root = fixture(),
+    target = fixture();
+  const git = new Git(root);
+  new Memory(root);
+  symlinkSync(target, join(root, '.relay', 'worktrees'), 'dir');
+  const branch = 'relay/escaped-worktree';
+
+  expect(() => git.prepare(branch, git.run(['rev-parse', 'HEAD']))).toThrow(
+    'Attempt worktree location must not pass through a symlink',
+  );
+  expect(existsSync(join(target, 'relay-escaped-worktree'))).toBe(false);
+});
 test('a pre-staged dependency-looking link is still visible to Git inspection', () => {
   const root = fixture();
   const git = new Git(root);

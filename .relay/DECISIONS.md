@@ -51,3 +51,5 @@ Hosted tests exposed inherited filter configuration: even a clean fixture could 
 ## E9 Recover worktree setup
 
 Finish missing dependency-link setup for an existing attempt only after validating its Git worktree and branch. Never replace any existing entry, including a dangling symlink. A directory-only Git ignore pattern need not ignore the link itself: exclude only the untracked top-level symlink in Relay's attempt layout whose target is the parent checkout's `node_modules`. Keep staged and tracked entries visible. Do not install packages or broaden the command/verification policy on resume.
+
+An existing path is an attempt only when its canonical location, Git top-level directory, shared common directory, branch, and parent worktree registration agree. Do not reuse a standalone or moved checkout, or create attempts through symlinked metadata directories. A lookalike dependency link of uncertain ownership remains visible in dirty checks and is not staged by Relay.
