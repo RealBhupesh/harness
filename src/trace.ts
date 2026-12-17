@@ -22,6 +22,15 @@ const EventSchema = z.object({
   payload: z.string(),
 });
 export type Event = z.infer<typeof EventSchema>;
+const ReceiptSchema = z.object({
+  fingerprint: z.string().optional(),
+  response: ResponseSchema,
+  position: z.number().optional(),
+});
+// JSON values cannot be SQLite blobs. Reserve X'' for unreadable legacy
+// payloads so they still fail closed on replay, without breaking other runs.
+const replayKey =
+  "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.key') ELSE X'' END";
 export class TraceStore {
   readonly db: Database.Database;
   constructor(readonly dir: string) {
@@ -36,9 +45,17 @@ export class TraceStore {
     this.db = new Database(join(dir, 'traces.sqlite'));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = FULL');
-    this.db.exec(
-      'CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, time TEXT NOT NULL, runId TEXT NOT NULL, taskId TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_task ON events(taskId);',
-    );
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS events (
+        id TEXT PRIMARY KEY, time TEXT NOT NULL, runId TEXT NOT NULL,
+        taskId TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS events_task ON events(taskId);
+      CREATE INDEX IF NOT EXISTS events_replay
+        ON events(runId, taskId, ${replayKey}) WHERE kind='llm';
+      CREATE INDEX IF NOT EXISTS events_failures
+        ON events(runId) WHERE kind='llm_error';
+    `);
   }
   record(kind: string, payload: unknown, context: TraceContext) {
     const event = EventSchema.parse({
@@ -68,6 +85,35 @@ export class TraceStore {
           .all(taskId)
       : this.db.prepare('SELECT * FROM events ORDER BY rowid').all();
     return z.array(EventSchema).parse(rows);
+  }
+  replay(context: TraceContext, key: string): Event | undefined {
+    // IS compares nullable planner task IDs exactly. Keep the first receipt,
+    // even if later duplicates have a different fingerprint. SQLite would
+    // otherwise favor scanning events_task in rowid order for a missing key.
+    const row = this.db
+      .prepare(
+        `
+        SELECT * FROM events INDEXED BY events_replay
+          WHERE kind='llm' AND runId=? AND taskId IS ?
+          AND ${replayKey} IN (?, X'') ORDER BY rowid LIMIT 1
+      `,
+      )
+      .get(context.runId, context.taskId, key);
+    return row === undefined ? undefined : EventSchema.parse(row);
+  }
+  *failures(runId: string): Iterable<Event> {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM events WHERE kind='llm_error' AND runId=? ORDER BY rowid",
+      )
+      .iterate(runId);
+    for (const row of rows) yield EventSchema.parse(row);
+  }
+  timeline(): Event[] {
+    const rows = this.db
+      .prepare('SELECT * FROM events ORDER BY rowid DESC LIMIT 200')
+      .all();
+    return z.array(EventSchema).parse(rows).reverse();
   }
   close() {
     this.db.close();
@@ -114,26 +160,13 @@ export class TracedProvider implements LLMProvider {
   recover(request: Request): Response | undefined {
     const context = this.context(),
       { key, fingerprint } = this.identity(request);
-    const cached = this.trace
-      .events(context.taskId ?? undefined)
-      .find(
-        (e) =>
-          e.kind === 'llm' &&
-          e.runId === context.runId &&
-          (JSON.parse(e.payload) as { key?: string }).key === key,
-      );
-    if (
-      cached &&
-      (JSON.parse(cached.payload) as { fingerprint?: string }).fingerprint !==
-        fingerprint
-    )
-      throw new Error(
-        'Recorded model response does not match current request or artifact',
-      );
+    const cached = this.trace.replay(context, key);
     if (cached) {
-      const data = z
-        .object({ response: ResponseSchema, position: z.number().optional() })
-        .parse(JSON.parse(cached.payload));
+      const data = ReceiptSchema.parse(JSON.parse(cached.payload));
+      if (data.fingerprint !== fingerprint)
+        throw new Error(
+          'Recorded model response does not match current request or artifact',
+        );
       if (this.inner instanceof MockProvider && data.position !== undefined)
         this.inner.position = data.position;
       this.trace.record('llm_recovered', { key }, context);
@@ -237,8 +270,7 @@ export function report(memory: Memory, trace: TraceStore) {
     done = tasks.filter((t) => t.status === 'done').length,
     cp = memory.checkpoint();
   const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Relay report</title><style>body{font:16px system-ui;max-width:1000px;margin:40px auto;padding:0 20px;background:#101827;color:#e5edf7}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #475569}pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin:12px 0}</style><h1>${escape(plan.objective)}</h1><p>${Math.round((done / tasks.length) * 100)}% complete · ${done}/${tasks.length} tasks · ${cp?.usage.tokens ?? 0} tokens · estimated API spend $${(cp?.usage.cost ?? 0).toFixed(4)}</p><p>${escape(cp?.stopReason ?? 'Running')}</p><h2>Tasks and failures</h2><table><tr><th>Task</th><th>Status</th><th>Attempts</th><th>Latest note</th></tr>${tasks.map((t) => `<tr><td>${escape(t.id + ': ' + t.title)}</td><td>${escape(t.status)}</td><td>${t.attempts}</td><td>${escape(t.notes.at(-1) ?? '')}</td></tr>`).join('')}</table><h2>Timeline (last 200 events)</h2>${trace
-    .events()
-    .slice(-200)
+    .timeline()
     .map(
       (e) =>
         `<details><summary>${escape(`${e.time} ${e.taskId ?? '-'} ${e.kind}`)}</summary><pre>${escape(e.payload)}</pre></details>`,

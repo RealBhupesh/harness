@@ -13,3 +13,5 @@
 - [x] E1 Token-efficient worker context, bounded evidence, and measured prompt savings
 
 - [x] E2 Subscription CLI providers, economy profile, autonomous continuation and duplicate context removal
+
+- [x] E3 Indexed model replay and failure accounting, bounded report timeline, repeatable trace benchmark

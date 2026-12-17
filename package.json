@@ -19,7 +19,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "relay": "tsx src/cli.ts",
-    "eval": "tsx evals/run.ts"
+    "eval": "tsx evals/run.ts",
+    "bench:trace": "node --import tsx evals/trace-bench.ts"
   },
   "dependencies": {
     "zod": "^4.3.6",
