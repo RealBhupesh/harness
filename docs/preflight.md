@@ -20,4 +20,13 @@ Preflight shows the recorded execution source, current and expected branch, acti
 
 The last five outcomes exit 0 even if warnings remain; CLI inspection errors exit 1. Use the JSON checks for the details rather than treating exit 0 as proof a run will succeed.
 
-Preflight is a point-in-time check, not a permit or a sandbox. It does not create runtime files, acquire/remove a lock, run project scripts, invoke a model, test quota/authentication, or guarantee a future command result. Git status skips the dirt check if filters are configured, and excludes submodule worktree dirt. A lock warning based on PID visibility is not proof of process ownership. Review warnings, use trusted repositories, and use an isolated runtime for actual execution. For proof of work already checked, use `relay receipts`; for a whole-plan completion gate, use `relay status --require-complete`.
+Preflight is a point-in-time check, not a permit or a sandbox. It does not create runtime files, acquire/remove a lock, run project scripts, invoke a model, test quota/authentication, or guarantee a future command result. Git inspection disables lazy fetches and optional index writes. If filters are configured, preflight checks staged and untracked changes without loading tracked file contents; it reports that unstaged tracked changes still need inspection. The JSON property `checkout.worktreeScan` distinguishes `root` from `index_and_untracked`. In partial mode, a nonzero dirt count is a known lower bound, and `null` means no dirt was found in the inspected subset, not that the checkout is clean. Submodule worktree dirt is not checked. A lock warning based on PID visibility is not proof of process ownership. Use trusted repositories and an isolated runtime for actual execution. For proof of work already checked, use `relay receipts`; for a whole-plan completion gate, use `relay status --require-complete`.
+
+## Exercise the operator workflow offline
+
+```sh
+pnpm build
+node examples/operator-stress.mjs /tmp/relay-operator-stress-new
+```
+
+Use a new destination. The recipe creates a local twelve-task mock plan, with four workers and staged dependencies. It interrupts only its own compiled coordinator just after the first merge, before combined integration checks. It inspects recovery three times, checks that the report does not claim completion, resumes with a bounded batch, then finishes and verifies every task's commit-pinned integration receipt. It leaves the synthetic fixture and its report available for inspection; it never contacts a model or modifies an existing checkout. The printed wall time measures this local fixture, not model or production performance.

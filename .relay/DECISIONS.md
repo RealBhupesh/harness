@@ -44,3 +44,6 @@ In the coordinator ledger, key a cursor by parent run, task, and worker attempt;
 
 ## E7 Static preflight
 Separate persisted progress, read-only preflight, and live CLI authentication checks. Inspect Git with optional locks and fsmonitor disabled; skip the dirt check when filters are configured. Reuse the runtime command allowlist and path validation without executing a command. Diagnose known blockers instead of editing recovery state, acquiring a lock, or inferring successful future execution.
+
+## E8 Filter-safe Git inspection
+Hosted tests exposed inherited filter configuration: even a clean fixture could yield unknown dirt. Under filters, inspect staged and untracked paths through Git metadata only and do not count unstaged tracked changes as clean. Preserve the fallback warning and block on definite changes. Disable lazy Git fetches for static inspection. Validate the full operator path with an interrupted local mock run, not by enabling live agents.

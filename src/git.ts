@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 export class Git {
   constructor(readonly root: string) {}
-  run(args: string[]): string {
+  run(args: string[], options: { offline?: boolean } = {}): string {
     return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: this.root,
       encoding: 'utf8',
@@ -14,6 +14,9 @@ export class Git {
         HOME: process.env.HOME,
         GIT_TERMINAL_PROMPT: '0',
         GIT_PAGER: 'cat',
+        ...(options.offline
+          ? { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' }
+          : {}),
       },
     }).trimEnd();
   }

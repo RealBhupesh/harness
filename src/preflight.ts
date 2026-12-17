@@ -18,14 +18,17 @@ type Check = {
 function inspectGit(root: string) {
   const git = new Git(root);
   const read = (...args: string[]) =>
-    git.run([
-      '--no-optional-locks',
-      '-c',
-      'core.fsmonitor=false',
-      '-c',
-      'core.untrackedCache=false',
-      ...args,
-    ]);
+    git.run(
+      [
+        '--no-optional-locks',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.untrackedCache=false',
+        ...args,
+      ],
+      { offline: true },
+    );
   if (realpathSync(read('rev-parse', '--show-toplevel')) !== root)
     throw new Error('Open the top level of the Git worktree.');
   const head = read('rev-parse', '--verify', 'HEAD');
@@ -51,8 +54,30 @@ function inspectGit(root: string) {
   const filters = read('config', '--list', '--name-only', '--null')
     .split('\0')
     .some((name) => name.startsWith('filter.'));
+  const worktreeScan = filters ? 'index_and_untracked' : 'root';
+  const notMetadata = (path: string) => path && !path.startsWith('.relay/');
+  // Both fallback queries use only Git metadata, not tracked content.
+  // A globally configured filter must not hide staged or untracked changes.
   const dirty = filters
-    ? null
+    ? new Set(
+        [
+          ...read('ls-files', '--others', '--exclude-standard', '-z').split(
+            '\0',
+          ),
+          ...read(
+            'diff-index',
+            '--cached',
+            '--name-only',
+            '--no-renames',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--ignore-submodules=dirty',
+            '-z',
+            'HEAD',
+            '--',
+          ).split('\0'),
+        ].filter(notMetadata),
+      ).size || null
     : read(
         'status',
         '--porcelain=v1',
@@ -62,8 +87,8 @@ function inspectGit(root: string) {
         '--ignore-submodules=dirty',
       )
         .split('\0')
-        .filter((line) => line && !line.slice(3).startsWith('.relay/')).length;
-  return { branch, head, dirty, operations };
+        .filter((line) => notMetadata(line.slice(3))).length;
+  return { branch, head, dirty, worktreeScan, operations };
 }
 
 function lockState(memory: Memory) {
@@ -100,19 +125,19 @@ export function preflight(memory: Memory) {
         'blocker',
         'Finish or inspect the in-progress Git operation before using Relay.',
       );
-    if (checkout.dirty === null)
+    if (checkout.worktreeScan === 'index_and_untracked')
       add(
-        'worktree',
+        'tracked_worktree',
         'warning',
-        'Read-only dirt check was skipped because Git filters are configured; inspect the checkout in a trusted environment.',
+        'Checked staged and untracked files only. Git filters are configured, so inspect unstaged tracked changes separately in a trusted environment.',
       );
-    else if (checkout.dirty > 0)
+    if (checkout.dirty !== null && checkout.dirty > 0)
       add(
         'worktree',
         'blocker',
         'Uncommitted changes outside .relay/ are present. Preserve them before proceeding.',
       );
-    else
+    else if (checkout.worktreeScan === 'root')
       add(
         'worktree',
         'pass',

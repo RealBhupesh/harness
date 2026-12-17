@@ -38,13 +38,22 @@ test('uninitialized preflight gives a setup blocker without touching the worktre
   const root = fixture();
   const index = join(root, '.git/index');
   const before = readFileSync(index);
+  const usesFilters = new Git(root)
+    .run(['config', '--list', '--name-only', '--null'])
+    .split('\0')
+    .some((name) => name.startsWith('filter.'));
   const result = cli(root);
   expect(result.status, result.stderr).toBe(2);
   expect(JSON.parse(result.stdout)).toMatchObject({
     schemaVersion: 1,
     scope: 'static_only',
     result: 'blocked',
-    checkout: { branch: 'main', dirty: 0, operations: [] },
+    checkout: {
+      branch: 'main',
+      dirty: usesFilters ? null : 0,
+      operations: [],
+      worktreeScan: usesFilters ? 'index_and_untracked' : 'root',
+    },
     checks: expect.arrayContaining([
       expect.objectContaining({
         id: 'configuration',
@@ -133,11 +142,36 @@ test('preflight does not guess that a filter-configured worktree is clean', () =
     checkout: { dirty: null },
     checks: expect.arrayContaining([
       expect.objectContaining({
-        id: 'worktree',
+        id: 'tracked_worktree',
         severity: 'warning',
       }),
     ]),
   });
+});
+
+test('filtered checkout still blocks staged and untracked edits without seeing unstaged tracked changes', () => {
+  const { root, git } = project();
+  const staged = join(root, 'staged.txt');
+  const untracked = join(root, 'untracked.txt');
+  writeFileSync(staged, 'staged work');
+  git.run(['add', 'staged.txt']);
+  writeFileSync(untracked, 'not staged');
+  writeFileSync(join(root, 'GOAL.md'), 'unstaged tracked edit');
+  git.run(['config', 'filter.relay.clean', 'node skipped.mjs']);
+  const index = readFileSync(join(root, '.git/index'));
+  const result = cli(root);
+  expect(result.status, result.stderr).toBe(2);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    result: 'blocked',
+    checkout: { dirty: 2, worktreeScan: 'index_and_untracked' },
+    checks: expect.arrayContaining([
+      expect.objectContaining({ id: 'worktree', severity: 'blocker' }),
+      expect.objectContaining({ id: 'tracked_worktree', severity: 'warning' }),
+    ]),
+  });
+  expect(readFileSync(join(root, '.git/index'))).toEqual(index);
+  expect(readFileSync(staged, 'utf8')).toBe('staged work');
+  expect(readFileSync(untracked, 'utf8')).toBe('not staged');
 });
 
 test('preflight distinguishes a missing active worktree from one not created yet', () => {

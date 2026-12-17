@@ -23,3 +23,5 @@
 - [x] E6 Incremental worker trace import, scoped billing and receipt queries, and crash-boundary recovery benchmark
 
 - [x] E7 Read-only start/resume preflight and actionable operator blockers
+
+- [x] E8 Filter-safe Git preflight fallback and twelve-task offline operator stress recipe

@@ -10,6 +10,8 @@ Run `pnpm build`, then `node examples/mock-demo.mjs /tmp/relay-demo-new`. Choose
 
 Before starting or resuming in your own repository, run `relay preflight` (or `relay preflight --json`). It inspects the branch, existing runtime state, check policy and known blockers without starting a run or probing provider authentication. See [how to read the result](docs/preflight.md). Use `relay doctor` separately to inspect installed subscription CLI authentication.
 
+To try an interruption and resume end to end on twelve local mock tasks, run [the operator stress recipe](docs/preflight.md#exercise-the-operator-workflow-offline).
+
 In a target repository, run `relay init`, configure `.relay/config.json`, and provide `.relay/mock.json` (scripted provider responses) for offline runs. Plans use explicit executable acceptance criteria. File checks are appropriate for text artifacts; code should include command criteria that run tests. Live adapters support OpenAI and Anthropic native HTTPS APIs. Set `provider`, role `models`, and per-million input/output `prices` in `.relay/config.json`. Supply only `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` through the environment; never put keys in config or the repository. Set budget caps before running. Costs are estimates from configured rates, not a billing guarantee.
 
 The command runner is a restricted policy boundary, not an operating-system sandbox. Repository tests and package scripts execute code. Use only trusted repositories inside an isolated development container.
