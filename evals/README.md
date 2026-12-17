@@ -15,6 +15,23 @@ Median milliseconds over 15 samples per operation after three warmups, on Node 2
 
 These are warm local timings, not a model speedup, token saving or end-to-end SLA. Writes and filesystem syncs vary: the small report was slightly slower in this sample. Setup and one-time indexing on first open are excluded. Indexes trade additional disk space and maintenance on writes for cheaper lookups. A query-plan test protects indexed lookup without baking wall-clock thresholds into CI.
 
+E4 adds an apples-to-apples page comparison to the same command: loading a task's full history then slicing, versus fetching the identical 100 events by cursor. Both paths assert the event IDs match. With the same runtime and sampling, median latency was **1.751 → 0.261 ms** with 1,000 seeded events and **22.225 → 0.291 ms** with 10,000. These timings are for in-process retrieval, not CLI startup, terminal output or live inference.
+
+## Parallel worker ledger benchmark
+
+Run `pnpm bench:parallel-ledger`. It builds parent/worker ledgers with 1,000 and 10,000 already mirrored events, each with about 2 KiB of text. Five percent are model responses with known usage. It verifies counts and times importing zero or one new event, reconciling usage, and viewing a task with no verification receipts. The baseline used the unchanged eager E5 import and accounting logic with the same fixture. The post-change run uses the actual coordinator's new import and accounting functions.
+
+Median milliseconds, 15 samples after three warmups, Node 24.24.0:
+
+| Operation                         | 1,000 events, before → after | 10,000 events, before → after |
+| --------------------------------- | ---------------------------: | ----------------------------: |
+| Resume, no new worker events      |                7.391 → 0.058 |               101.929 → 0.094 |
+| Resume, one new worker event      |                7.085 → 0.309 |               104.060 → 0.546 |
+| Reconcile worker usage            |                2.069 → 0.578 |                31.264 → 2.889 |
+| Read receipts on a task with none |                0.140 → 0.016 |                 8.512 → 0.015 |
+
+First resume from pre-cursor history still requires a one-time prefix check. Its single observed sample at 10,000 events was 248.033 ms before and 196.961 ms after, separate from the warm medians. These are local operations, not overall agent, fresh full-import, model or network latency. Cold schema/index construction and fixture creation are outside the measured windows.
+
 ## Task scorecard
 
 `pnpm eval` runs four isolated Git repositories: add a function while retaining an existing export, fix a failing addition test (the mock deliberately requires a second attempt), refactor a sum implementation without changing behavior, and a synthetic long-context task with repeated document reads before implementation. Each uses actual tool writes, test commands, independent verification and Git integration. A scoring oracle outside the worker checkout checks additional cases after integration. A separate negative guard claims success while leaving broken code and must be rejected.

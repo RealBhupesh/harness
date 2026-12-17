@@ -222,6 +222,7 @@ export const CheckpointSchema = z.object({
   stopReason: z.string().nullable(),
   snapshotPlan: PlanSchema.optional(),
   verificationTree: z.string().nullable().default(null),
+  verificationReceiptId: z.string().uuid().nullable().default(null),
   pendingMutation: z
     .object({
       path: z.string(),

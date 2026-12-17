@@ -2,7 +2,7 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { ConfigSchema, allTasks } from './schema.js';
+import { ConfigSchema } from './schema.js';
 import { Memory } from './memory.js';
 import { createProvider } from './provider-factory.js';
 import { generatePlan } from './planning.js';
@@ -12,16 +12,71 @@ import { CLIProvider } from './cli-provider.js';
 import { answer } from './questions.js';
 import { ParallelCoordinator } from './parallel.js';
 import { Orchestrator } from './orchestrator.js';
-import { TraceStore, report } from './trace.js';
+import { TracePageOptions, TraceStore, report } from './trace.js';
+import { status, statusText } from './status.js';
+import { readReceipts } from './receipts.js';
+import { preflight } from './preflight.js';
+
+function traceOptions(args: string[]) {
+  const [taskId, ...flags] = args;
+  if (!taskId || taskId.startsWith('-'))
+    throw new Error(
+      'Expected trace <taskId> [--json [--after ID] [--limit N]]',
+    );
+  if (!flags.length) return { taskId, page: null };
+  if (flags.shift() !== '--json')
+    throw new Error('Trace paging requires --json');
+  const opts: Record<string, string> = {};
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i]!;
+    const value = flags[i + 1];
+    if ((flag !== '--after' && flag !== '--limit') || !value || flag in opts)
+      throw new Error('Expected --after ID or --limit N (each at most once)');
+    opts[flag] = value;
+  }
+  return {
+    taskId,
+    page: TracePageOptions.parse({
+      after: opts['--after'],
+      limit: opts['--limit'],
+    }),
+  };
+}
 export async function main(argv = process.argv.slice(2), root = process.cwd()) {
   const [command, ...args] = argv;
   if (!command || command === '--help') {
     console.log(
-      'relay init [--profile economy --provider codex-cli|claude-cli|hybrid] | profile economy --provider NAME | doctor | plan | auto [--max-tasks N] [--parallel N] | run [--max-tasks N] [--parallel N] | resume [--max-tasks N] | status | trace <taskId> | report | answer <taskId> <text>',
+      'relay init [--profile economy --provider codex-cli|claude-cli|hybrid] | profile economy --provider NAME | doctor | preflight [--json] | plan | auto [--max-tasks N] [--parallel N] | run [--max-tasks N] [--parallel N] | resume [--max-tasks N] | status [--json] [--require-complete] | trace <taskId> [--json [--after ID] [--limit N]] | receipts <taskId> [--json] | report | answer <taskId> <text>',
     );
     return;
   }
-  const memory = new Memory(root);
+  const memory = new Memory(root, !['status', 'preflight'].includes(command));
+  if (command === 'preflight') {
+    if (args.length > 1 || (args[0] !== undefined && args[0] !== '--json'))
+      throw new Error('Expected preflight [--json]');
+    const result = preflight(memory);
+    console.log(
+      args[0] === '--json'
+        ? JSON.stringify(result)
+        : [
+            `Relay preflight: ${result.result} (static only)`,
+            ...(result.checkout?.branch
+              ? [`Branch: ${result.checkout.branch}`]
+              : []),
+            ...(result.activeTasks.length
+              ? [`Active tasks: ${result.activeTasks.join(', ')}`]
+              : []),
+            ...(result.readyTasks.length
+              ? [`Ready tasks: ${result.readyTasks.join(', ')}`]
+              : []),
+            ...result.checks.map(
+              (check) => `${check.severity}: ${check.message}`,
+            ),
+            result.nextAction,
+          ].join('\n'),
+    );
+    return result.result === 'blocked' ? 2 : 0;
+  }
   if (command === 'init' || command === 'profile') {
     let selection: import('./profiles.js').Selection = 'codex-cli',
       economy = command === 'profile';
@@ -96,15 +151,17 @@ export async function main(argv = process.argv.slice(2), root = process.cwd()) {
     return;
   }
   if (command === 'trace' || command === 'report') {
+    const trace = command === 'trace' ? traceOptions(args) : null;
     const store = new TraceStore(memory.dir);
     try {
-      if (command === 'trace') {
-        if (!args[0]) throw new Error('Expected task ID');
+      if (trace) {
         console.log(
-          store
-            .events(args[0])
-            .map((e) => `${e.time} ${e.kind} ${e.payload}`)
-            .join('\n'),
+          trace.page
+            ? JSON.stringify(store.page(trace.taskId, trace.page))
+            : store
+                .events(trace.taskId)
+                .map((e) => `${e.time} ${e.kind} ${e.payload}`)
+                .join('\n'),
         );
       } else {
         report(memory, store);
@@ -115,13 +172,53 @@ export async function main(argv = process.argv.slice(2), root = process.cwd()) {
     }
     return;
   }
-  if (command === 'status') {
-    const plan = memory.loadPlan(),
-      cp = memory.checkpoint();
-    console.log(
-      `${plan.objective}\n${allTasks(plan).filter((t) => t.status === 'done').length}/${allTasks(plan).length} done\nTokens: ${cp?.usage.tokens ?? 0}; estimated API spend: $${(cp?.usage.cost ?? 0).toFixed(4)}\n${memory.read('STATE.md')}`,
-    );
+  if (command === 'receipts') {
+    const [taskId, flag, ...extra] = args;
+    if (
+      !taskId ||
+      !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(taskId) ||
+      (flag !== undefined && flag !== '--json') ||
+      extra.length
+    )
+      throw new Error('Expected receipts <taskId> [--json]');
+    const store = new TraceStore(memory.dir);
+    try {
+      const result = readReceipts(store, taskId);
+      if (flag === '--json') console.log(JSON.stringify(result));
+      else if (!result.receipts.length)
+        console.log(`No verification receipts recorded for ${taskId}.`);
+      else
+        console.log(
+          result.receipts
+            .map((receipt) =>
+              [
+                `${receipt.scope} ${receipt.outcome} · ${receipt.attemptRef} · ${receipt.recordedAt}`,
+                `  tree: ${receipt.artifact?.tree ?? 'not pinned'}`,
+                `  commit: ${receipt.artifact?.commit ?? 'not recorded'}`,
+                ...receipt.checks.map(
+                  (step) =>
+                    `  ${step.status.padEnd(11)} ${step.id} ${step.label}${step.exitCode === undefined ? '' : ` (exit ${step.exitCode})`}`,
+                ),
+                ...(receipt.reason ? [`  reason: ${receipt.reason}`] : []),
+              ].join('\n'),
+            )
+            .join('\n'),
+        );
+    } finally {
+      store.close();
+    }
     return;
+  }
+  if (command === 'status') {
+    if (args.some((flag) => flag !== '--json' && flag !== '--require-complete'))
+      throw new Error('Expected status [--json] [--require-complete]');
+    const result = status(memory);
+    console.log(
+      args.includes('--json') ? JSON.stringify(result) : statusText(result),
+    );
+    return args.includes('--require-complete') && result.state !== 'complete'
+      ? 2
+      : 0;
   }
   if (!['plan', 'run', 'resume', 'auto', 'doctor'].includes(command))
     throw new Error(`Unknown command: ${command}`);
@@ -220,7 +317,11 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 )
-  main().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  });
+  main()
+    .then((code) => {
+      if (code !== undefined) process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    });

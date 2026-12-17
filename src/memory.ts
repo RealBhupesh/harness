@@ -1,4 +1,5 @@
 import { redact } from './redact.js';
+import { z } from 'zod';
 import {
   appendFileSync,
   closeSync,
@@ -34,7 +35,10 @@ export function atomicWrite(path: string, content: string) {
 }
 export class Memory {
   readonly dir: string;
-  constructor(readonly root: string) {
+  constructor(
+    readonly root: string,
+    create = true,
+  ) {
     this.root = realpathSync(root);
     this.dir = join(this.root, '.relay');
     try {
@@ -48,7 +52,7 @@ export class Memory {
       ))
         throw error;
     }
-    mkdirSync(this.dir, { recursive: true });
+    if (create) mkdirSync(this.dir, { recursive: true });
   }
   private path(name: string): string {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name))
@@ -89,6 +93,35 @@ export class Memory {
     if (text)
       return PlanSchema.parse((JSON.parse(text) as { plan: unknown }).plan);
     return this.checkpoint()?.snapshotPlan ?? this.loadPlan();
+  }
+  // One read of the authoritative record: a crash may leave its Markdown
+  // and JSON projections (including checkpoint.json in parallel mode) behind.
+  snapshot(): {
+    source: 'parallel' | 'checkpoint' | 'plan' | 'none';
+    plan: Plan | null;
+    checkpoint: Checkpoint | null;
+  } {
+    const journal = this.read('parallel.json');
+    if (journal)
+      return {
+        source: 'parallel',
+        ...z
+          .object({ plan: PlanSchema, checkpoint: CheckpointSchema })
+          .parse(JSON.parse(journal)),
+      };
+    const checkpoint = this.checkpoint();
+    if (checkpoint?.snapshotPlan)
+      return {
+        source: 'checkpoint',
+        plan: checkpoint.snapshotPlan,
+        checkpoint,
+      };
+    const text = this.read('plan.json');
+    return {
+      source: text ? 'plan' : 'none',
+      plan: text ? PlanSchema.parse(JSON.parse(text)) : null,
+      checkpoint,
+    };
   }
   publishPlan(plan: Plan) {
     const cp = this.checkpoint(),

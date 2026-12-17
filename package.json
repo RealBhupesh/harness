@@ -20,7 +20,8 @@
     "format:check": "prettier --check .",
     "relay": "tsx src/cli.ts",
     "eval": "tsx evals/run.ts",
-    "bench:trace": "node --import tsx evals/trace-bench.ts"
+    "bench:trace": "node --import tsx evals/trace-bench.ts",
+    "bench:parallel-ledger": "node --import tsx evals/parallel-ledger-bench.ts"
   },
   "dependencies": {
     "zod": "^4.3.6",

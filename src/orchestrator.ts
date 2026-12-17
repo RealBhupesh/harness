@@ -1,6 +1,7 @@
 import { compactText, promptTask, workerPrompt } from './prompts.js';
 import { deadlineSignal } from './limits.js';
 import { reconcileFailureUsage } from './usage.js';
+import { VerificationReceipt, linkVerification } from './receipts.js';
 import { TraceStore, TracedProvider, TracedTools, report } from './trace.js';
 import { BudgetProvider, BudgetExceeded } from './budget.js';
 import { RunLock } from './lock.js';
@@ -169,6 +170,7 @@ export class Orchestrator {
             cp.messages = [];
             cp.pendingMutation = null;
             cp.verificationTree = null;
+            cp.verificationReceiptId = null;
             cp.pendingTools = [];
             cp.toolIndex = 0;
             cp.awaitingToolFinish = false;
@@ -273,29 +275,45 @@ export class Orchestrator {
             cp.awaitingToolFinish = false;
             transition(usedTools ? 'EXECUTE' : 'VERIFY');
           } else if (cp.phase === 'VERIFY') {
-            const evidence = await verify(
+            const receipt = new VerificationReceipt(
+              trace,
+              context(),
+              'attempt',
+              cp.branch!,
               findTask(),
-              tools(),
-              provider,
               this.config,
-              () => {
-                const diff = taskGit().diff(),
-                  tree = taskGit().run(['write-tree']);
-                if (cp.verificationTree && cp.verificationTree !== tree)
-                  throw new Error(
-                    'Verification artifact changed after checkpoint',
-                  );
-                cp.verificationTree = tree;
-                transition('VERIFY');
-                return { diff, tree };
-              },
-              operationSignal(),
-              `${cp.branch}/verifier`,
             );
-            this.memory.write(
-              `evidence-${findTask().id}.json`,
-              JSON.stringify(evidence, null, 2),
-            );
+            try {
+              const evidence = await verify(
+                findTask(),
+                tools(),
+                provider,
+                this.config,
+                () => {
+                  const diff = taskGit().diff(),
+                    tree = taskGit().run(['write-tree']);
+                  if (cp.verificationTree && cp.verificationTree !== tree)
+                    throw new Error(
+                      'Verification artifact changed after checkpoint',
+                    );
+                  cp.verificationTree = tree;
+                  transition('VERIFY');
+                  return { diff, tree };
+                },
+                operationSignal(),
+                `${cp.branch}/verifier`,
+                receipt,
+              );
+              this.memory.write(
+                `evidence-${findTask().id}.json`,
+                JSON.stringify(evidence, null, 2),
+              );
+              receipt.pass();
+            } catch (error) {
+              receipt.fail(error);
+              throw error;
+            }
+            cp.verificationReceiptId = receipt.id;
             transition('COMMIT');
           } else if (cp.phase === 'COMMIT') {
             // A commit may exist when a crash occurred before the phase checkpoint.
@@ -319,7 +337,22 @@ export class Orchestrator {
                 .startsWith(`feat(${findTask().id}):`)
             )
               throw new Error('Unexpected commit on task branch');
-            this.git.integrate(cp.baseBranch!, cp.branch!);
+            const commit = taskGit().run(['rev-parse', 'HEAD']);
+            if (
+              cp.verificationTree &&
+              taskGit().run(['rev-parse', `${commit}^{tree}`]) !==
+                cp.verificationTree
+            )
+              throw new Error('Commit differs from verified artifact');
+            this.git.integrate(cp.baseBranch!, commit);
+            if (cp.verificationReceiptId && cp.verificationTree)
+              linkVerification(
+                trace,
+                context(),
+                cp.verificationReceiptId,
+                cp.verificationTree,
+                commit,
+              );
             findTask().status = 'done';
             transition('REFLECT');
           } else {
