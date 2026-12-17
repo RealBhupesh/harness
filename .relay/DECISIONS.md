@@ -29,3 +29,6 @@ Use bounded batches of dependency-ready tasks rather than a continuously refille
 
 ## Evaluation and scheduled execution
 Use deterministic mock fixtures for pipeline regression and separate immutable scoring oracles for behavior; report mock scores as simulated rather than model capability. Optional live evaluations use explicit configuration and per-fixture caps. Scheduled execution is disabled by default, runs serially on a persistent automation branch, uses non-forced pushes and opens a review PR. Completed task boundaries persist through that branch. Interrupted runner worktrees are exported for manual inspection, not silently reconstructed from an incomplete plan on a fresh runner. Automatic cross-runner recovery remains a documented limitation.
+
+## E3 Trace lookup
+Index the existing SQLite ledger rather than maintaining a second cache. Model replay keeps the first matching run, task (including a null planner task), and key, then verifies the fingerprint. Unreadable JSON must not silently turn a paid call into a cache miss. A scoped partial index streams failed-call receipts for reconciliation. Reports query the last 200 rows in reverse insertion order and reverse those rows in memory. The full task trace and JSONL mirror remain unchanged.

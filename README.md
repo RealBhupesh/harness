@@ -52,6 +52,8 @@ LLM trace events record original/sent message bytes and omissions. `pnpm eval` i
 
 ## Evaluations and automation
 
+Run `pnpm bench:trace` to see how model-response lookup and report generation scale from 1,000 to 10,000 local events. On one offline run, a missing response took 0.026 ms at 10,000 events, down from 32.193 ms. This measures SQLite replay overhead, not model speed. See [method and results](evals/README.md#trace-benchmark).
+
 Run `pnpm eval` for isolated offline benchmarks and an oracle-backed scorecard. Optional real-provider runs require explicit configuration; see [evals/README.md](evals/README.md). The [scheduled workflow](docs/continuous-running.md) is disabled by default and opens a progress PR only when explicitly enabled. Interrupted Actions worktrees require manual recovery; local crash resume is tested.
 
 [Cloud setup](docs/cloud-environment.md) describes writable caches, reusable installation, and continuation instructions. `GOAL.md` still needs your real objective before Relay can generate the downstream plan.
