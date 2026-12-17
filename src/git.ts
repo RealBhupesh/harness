@@ -1,5 +1,11 @@
-import { existsSync, mkdirSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  symlinkSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 export class Git {
   constructor(readonly root: string) {}
@@ -25,11 +31,27 @@ export class Git {
     if (!name) throw new Error('Relay requires a named branch');
     return name;
   }
+  private isUntrackedDependencyLink(): boolean {
+    const worktrees = dirname(this.root);
+    const relay = dirname(worktrees);
+    if (basename(worktrees) !== 'worktrees' || basename(relay) !== '.relay')
+      return false;
+    const modules = join(this.root, 'node_modules');
+    return (
+      lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink() ===
+        true &&
+      readlinkSync(modules) === join(dirname(relay), 'node_modules') &&
+      !this.run(['ls-files', '--cached', '--', 'node_modules'])
+    );
+  }
   changes(): string[] {
-    return this.run(['status', '--porcelain', '--untracked-files=all'])
+    const lines = this.run(['status', '--porcelain', '--untracked-files=all'])
       .split('\n')
       .filter(Boolean)
       .filter((line) => !line.slice(3).startsWith('.relay/'));
+    if (lines.includes('?? node_modules') && this.isUntrackedDependencyLink())
+      return lines.filter((line) => line !== '?? node_modules');
+    return lines;
   }
   worktree(branch: string): string {
     return join(this.root, '.relay', 'worktrees', branch.replaceAll('/', '-'));
@@ -45,15 +67,21 @@ export class Git {
         throw new Error(
           'Attempt worktree metadata is incomplete or unexpected',
         );
-      return path;
+    } else {
+      if (this.changes().length)
+        throw new Error('Repository must be clean before a task');
+      mkdirSync(join(this.root, '.relay', 'worktrees'), { recursive: true });
+      this.run(['worktree', 'add', '-b', branch, path, baseSha]);
     }
-    if (this.changes().length)
-      throw new Error('Repository must be clean before a task');
-    mkdirSync(join(this.root, '.relay', 'worktrees'), { recursive: true });
-    this.run(['worktree', 'add', '-b', branch, path, baseSha]);
+    // The worktree can already exist after a crash between Git creation and
+    // dependency setup. Finish setup without replacing any attempt-local entry.
     const modules = join(this.root, 'node_modules');
-    if (existsSync(modules))
-      symlinkSync(modules, join(path, 'node_modules'), 'dir');
+    const attemptModules = join(path, 'node_modules');
+    if (
+      existsSync(modules) &&
+      !lstatSync(attemptModules, { throwIfNoEntry: false })
+    )
+      symlinkSync(modules, attemptModules, 'dir');
     return path;
   }
   diff(): string {
@@ -76,6 +104,10 @@ export class Git {
           .filter((name) => name && !name.startsWith('.relay/')),
       ),
     ];
+    // A directory-only ignore pattern does not match the runtime symlink.
+    // Never add Relay's own untracked dependency link to the verified tree.
+    if (names.includes('node_modules') && this.isUntrackedDependencyLink())
+      names.splice(names.indexOf('node_modules'), 1);
     for (let start = 0; start < names.length; start += 100)
       this.run([
         'add',

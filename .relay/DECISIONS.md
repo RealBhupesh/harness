@@ -47,3 +47,7 @@ Separate persisted progress, read-only preflight, and live CLI authentication ch
 
 ## E8 Filter-safe Git inspection
 Hosted tests exposed inherited filter configuration: even a clean fixture could yield unknown dirt. Under filters, inspect staged and untracked paths through Git metadata only and do not count unstaged tracked changes as clean. Preserve the fallback warning and block on definite changes. Disable lazy Git fetches for static inspection. Validate the full operator path with an interrupted local mock run, not by enabling live agents.
+
+## E9 Recover worktree setup
+
+Finish missing dependency-link setup for an existing attempt only after validating its Git worktree and branch. Never replace any existing entry, including a dangling symlink. A directory-only Git ignore pattern need not ignore the link itself: exclude only the untracked top-level symlink in Relay's attempt layout whose target is the parent checkout's `node_modules`. Keep staged and tracked entries visible. Do not install packages or broaden the command/verification policy on resume.

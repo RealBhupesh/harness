@@ -20,6 +20,13 @@ Memory.prototype.saveCheckpoint = function (cp) {
   original.call(this, cp);
   if (cp.phase === mode) kill();
 };
+const gitRun = Git.prototype.run;
+Git.prototype.run = function (args, options) {
+  const result = gitRun.call(this, args, options);
+  if (mode === 'worktree-added' && args[0] === 'worktree' && args[1] === 'add')
+    kill();
+  return result;
+};
 const integrate = Git.prototype.integrate;
 Git.prototype.integrate = function (...args) {
   integrate.apply(this, args);

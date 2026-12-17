@@ -1,6 +1,16 @@
 import { expect, test } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { Git } from '../src/git.js';
 import { Memory } from '../src/memory.js';
 import { PlanSchema } from '../src/schema.js';
 import { fixture, plan } from './helpers.js';
@@ -60,6 +70,129 @@ for (const phase of [
     ).toBe('2');
   });
 }
+test('resuming after worktree creation finishes local dependency setup before verification', () => {
+  const root = fixture();
+  const git = new Git(root);
+  appendFileSync(join(root, '.gitignore'), 'node_modules/\n');
+  writeFileSync(
+    join(root, 'verify.cjs'),
+    "const assert = require('node:assert/strict');" +
+      "assert.equal(require('./node_modules/fixture.cjs'), 'dependency');" +
+      "assert.equal(require('node:fs').readFileSync('hello.txt', 'utf8'), 'Hello Relay');",
+  );
+  git.run(['add', '.gitignore', 'verify.cjs']);
+  git.run(['commit', '-m', 'seed local verification']);
+  mkdirSync(join(root, 'node_modules'));
+  writeFileSync(
+    join(root, 'node_modules', 'fixture.cjs'),
+    "module.exports = 'dependency';",
+  );
+  const memory = new Memory(root);
+  memory.savePlan(PlanSchema.parse(plan));
+  memory.write(
+    'config.json',
+    JSON.stringify({
+      provider: 'mock',
+      maxAttempts: 1,
+      verificationCommands: [['node', '--test', 'verify.cjs']],
+    }),
+  );
+  memory.write(
+    'mock.json',
+    JSON.stringify([
+      {
+        content: '',
+        toolCalls: [
+          {
+            name: 'write',
+            args: { path: 'hello.txt', content: 'Hello Relay' },
+          },
+        ],
+      },
+      { content: 'done' },
+      {
+        content: JSON.stringify({
+          criteria: [{ id: 'A1', passed: true, evidence: 'Greeting exists' }],
+          summary: 'Verified',
+        }),
+      },
+    ]),
+  );
+  const before = git.run(['rev-parse', 'HEAD']);
+  const flags = ['--import', import.meta.resolve('tsx')];
+  const killed = spawnSync(
+    process.execPath,
+    [...flags, resolve('tests/crash-child.mjs'), root, 'worktree-added'],
+    { encoding: 'utf8' },
+  );
+  expect(killed.signal, killed.stderr).toBe('SIGKILL');
+  expect(memory.checkpoint()?.phase).toBe('PREPARE_CONTEXT');
+  const attempt = git.worktree(memory.checkpoint()!.branch!);
+  expect(existsSync(attempt)).toBe(true);
+  expect(existsSync(join(attempt, 'node_modules'))).toBe(false);
+  expect(git.run(['rev-parse', 'HEAD'])).toBe(before);
+
+  const resumed = spawnSync(
+    process.execPath,
+    [...flags, resolve('src/cli.ts'), 'resume', '--max-tasks', '1'],
+    { cwd: root, encoding: 'utf8' },
+  );
+  expect(resumed.status, resumed.stderr).toBe(0);
+  const finalTask = memory.loadPlan().milestones[0]!.tasks[0]!;
+  expect(finalTask.status, finalTask.notes.join('\n')).toBe('done');
+  expect(finalTask.attempts).toBe(1);
+  expect(readlinkSync(join(attempt, 'node_modules'))).toBe(
+    join(root, 'node_modules'),
+  );
+  expect(readFileSync(join(root, 'node_modules', 'fixture.cjs'), 'utf8')).toBe(
+    "module.exports = 'dependency';",
+  );
+  expect(
+    git.run(['ls-tree', '--name-only', 'HEAD', '--', 'node_modules']),
+  ).toBe('');
+  expect(new Git(attempt).changes()).toEqual([]);
+  expect(git.run(['rev-list', '--count', before + '..HEAD'])).toBe('1');
+});
+test.each(['directory', 'dangling link'])(
+  'preparing an existing attempt preserves its node_modules %s',
+  (existing) => {
+    const root = fixture();
+    const git = new Git(root);
+    const branch = 'relay/existing-attempt';
+    const base = git.run(['rev-parse', 'HEAD']);
+    const attempt = git.prepare(branch, base);
+    mkdirSync(join(root, 'node_modules'));
+    const modules = join(attempt, 'node_modules');
+    const marker = join(modules, 'fixture.txt');
+    const absentTarget = join(root, 'not-installed');
+    if (existing === 'directory') {
+      mkdirSync(modules);
+      writeFileSync(marker, 'attempt-specific installation');
+    } else {
+      symlinkSync(absentTarget, modules, 'dir');
+    }
+    expect(git.prepare(branch, base)).toBe(attempt);
+    if (existing === 'directory')
+      expect(readFileSync(marker, 'utf8')).toBe(
+        'attempt-specific installation',
+      );
+    else expect(readlinkSync(modules)).toBe(absentTarget);
+  },
+);
+test('a pre-staged dependency-looking link is still visible to Git inspection', () => {
+  const root = fixture();
+  const git = new Git(root);
+  const base = git.run(['rev-parse', 'HEAD']);
+  const attempt = git.prepare('relay/staged-dependency', base);
+  mkdirSync(join(root, 'node_modules'));
+  symlinkSync(join(root, 'node_modules'), join(attempt, 'node_modules'), 'dir');
+  const attemptGit = new Git(attempt);
+  expect(attemptGit.changes()).toEqual([]);
+  attemptGit.run(['add', '--force', '--', 'node_modules']);
+  expect(attemptGit.changes()).toContain('A  node_modules');
+  expect(attemptGit.diff()).toContain('new file mode 120000');
+  expect(git.run(['rev-parse', 'HEAD'])).toBe(base);
+});
 test('an active run lock prevents a second orchestrator from modifying checkpoints', () => {
   const memory = new Memory(fixture());
   const first = new RunLock(memory.dir);
@@ -224,7 +357,6 @@ test('SIGKILL after verifier response recovers durable response and accounts its
 test('a patch changed after a recorded verifier response cannot inherit stale approval', async () => {
   const { writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
-  const { Git } = await import('../src/git.js');
   const root = fixture(),
     memory = new Memory(root);
   memory.savePlan(PlanSchema.parse(plan));
